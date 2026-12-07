@@ -15,6 +15,7 @@
   <div class="panel-heading strong">Webhook / Manage webhook</div>
   <div class="panel-body">
     <form method="POST" validate="true" autocomplete="off">
+      @helpers.csrfField
       <fieldset class="form-group">
         <label class="strong" for="url">Payload URL</label>
         <div>
@@ -74,7 +75,7 @@
       <div class="text-right">
       @if(!create){
         <input type="submit" class="btn btn-success" value="Update webhook" formaction="@editButtonUrl" />
-        <a href="@deleteButtonUrl?url=@helpers.urlEncode(webHook.url)" class="btn btn-danger" onclick="return confirm('delete webhook for @webHook.url ?')">
+        <a data-method="post" href="@deleteButtonUrl?url=@helpers.urlEncode(webHook.url)" class="btn btn-danger" onclick="return confirm('delete webhook for @webHook.url ?')">
           Delete webhook
         </a>
       } else {

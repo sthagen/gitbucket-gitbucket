@@ -5,11 +5,13 @@ import java.nio.file.Files
 import java.io.File
 
 import gitbucket.core.util.{FileUtil, HttpClientUtil}
+import org.apache.http.{HttpRequest, HttpRequestInterceptor}
 import org.apache.http.client.entity.UrlEncodedFormEntity
-import org.apache.http.client.methods.{HttpGet, HttpPatch, HttpPost, HttpPut}
-import org.apache.http.entity.StringEntity
+import org.apache.http.client.methods.{HttpDelete, HttpGet, HttpPatch, HttpPost, HttpPut}
+import org.apache.http.entity.{ByteArrayEntity, ContentType, StringEntity}
 import org.apache.http.impl.client.{BasicCookieStore, CloseableHttpClient, HttpClients}
 import org.apache.http.message.BasicNameValuePair
+import org.apache.http.protocol.HttpContext
 import org.apache.http.util.EntityUtils
 import org.eclipse.jetty.server.handler.StatisticsHandler
 import org.eclipse.jetty.server.{Handler, Server}
@@ -18,6 +20,7 @@ import org.kohsuke.github.{GHRepository, GitHub, GitHubBuilder}
 
 import java.util.{Arrays => JArrays}
 import java.util.Base64
+import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 class TestingGitBucketServer(val port: Int = 19999) extends AutoCloseable {
@@ -25,6 +28,8 @@ class TestingGitBucketServer(val port: Int = 19999) extends AutoCloseable {
 
   private var server: Server = null
   private var dir: File = null
+  // Restored on close, so that later tests in this JVM don't get this server's (deleted) home as Directory.GitBucketHome
+  private val previousHome = System.getProperty("gitbucket.home")
 
   start()
 
@@ -189,6 +194,28 @@ class TestingGitBucketServer(val port: Int = 19999) extends AutoCloseable {
     }
   }
 
+  /** Perform an authenticated POST request with a binary body and return the status code and response body. */
+  def postBytesApi(path: String, body: Array[Byte], login: String, password: String): ApiResponse = {
+    HttpClientUtil.withHttpClient(None) { httpClient =>
+      val post = new HttpPost(s"http://localhost:$port$path")
+      val credentials = Base64.getEncoder.encodeToString(s"$login:$password".getBytes("UTF-8"))
+      post.setHeader("Authorization", s"Basic $credentials")
+      post.setEntity(new ByteArrayEntity(body, ContentType.APPLICATION_OCTET_STREAM))
+      val response = httpClient.execute(post)
+      val responseBody = Option(response.getEntity).map(EntityUtils.toString(_, "UTF-8")).getOrElse("")
+      ApiResponse(response.getStatusLine.getStatusCode, responseBody)
+    }
+  }
+
+  /** Perform an anonymous GET request and return the status code and the response body as bytes. */
+  def getAnonymousBytes(path: String): (Int, Array[Byte]) = {
+    HttpClientUtil.withHttpClient(None) { httpClient =>
+      val response = httpClient.execute(new HttpGet(s"http://localhost:$port$path"))
+      val responseBody = Option(response.getEntity).map(EntityUtils.toByteArray).getOrElse(Array.emptyByteArray)
+      (response.getStatusLine.getStatusCode, responseBody)
+    }
+  }
+
   /** Perform an authenticated PATCH request with a JSON body and return the status code and response body. */
   def patchApi(path: String, body: String, login: String, password: String): ApiResponse = {
     HttpClientUtil.withHttpClient(None) { httpClient =>
@@ -212,6 +239,57 @@ class TestingGitBucketServer(val port: Int = 19999) extends AutoCloseable {
       val response = httpClient.execute(put)
       val responseBody = Option(response.getEntity).map(EntityUtils.toString(_, "UTF-8")).getOrElse("")
       ApiResponse(response.getStatusLine.getStatusCode, responseBody)
+    }
+  }
+
+  /** Perform an authenticated PUT request with a JSON body and return the status code and response body. */
+  def putApi(path: String, body: String, login: String, password: String): ApiResponse = {
+    HttpClientUtil.withHttpClient(None) { httpClient =>
+      val put = new HttpPut(s"http://localhost:$port$path")
+      val credentials = Base64.getEncoder.encodeToString(s"$login:$password".getBytes("UTF-8"))
+      put.setHeader("Authorization", s"Basic $credentials")
+      put.setHeader("Content-Type", "application/json")
+      put.setEntity(new StringEntity(body, "UTF-8"))
+      val response = httpClient.execute(put)
+      val responseBody = Option(response.getEntity).map(EntityUtils.toString(_, "UTF-8")).getOrElse("")
+      ApiResponse(response.getStatusLine.getStatusCode, responseBody)
+    }
+  }
+
+  /** Perform an authenticated DELETE request and return the status code and response body. */
+  def deleteApi(path: String, login: String, password: String): ApiResponse = {
+    HttpClientUtil.withHttpClient(None) { httpClient =>
+      val delete = new HttpDelete(s"http://localhost:$port$path")
+      val credentials = Base64.getEncoder.encodeToString(s"$login:$password".getBytes("UTF-8"))
+      delete.setHeader("Authorization", s"Basic $credentials")
+      val response = httpClient.execute(delete)
+      val responseBody = Option(response.getEntity).map(EntityUtils.toString(_, "UTF-8")).getOrElse("")
+      ApiResponse(response.getStatusLine.getStatusCode, responseBody)
+    }
+  }
+
+  /** Post a web form as the given user; returns the status code and the Location header (or the body). */
+  def postForm(path: String, form: Seq[(String, String)], login: String, password: String): ApiResponse = {
+    withWebSession(login, password) { httpClient =>
+      val post = new HttpPost(s"http://localhost:$port$path")
+      post.setEntity(new UrlEncodedFormEntity(JArrays.asList(form.map { case (k, v) =>
+        new BasicNameValuePair(k, v)
+      }*)))
+      val response = httpClient.execute(post)
+      val body = Option(response.getFirstHeader("Location"))
+        .map(_.getValue)
+        .getOrElse(Option(response.getEntity).map(EntityUtils.toString(_, "UTF-8")).getOrElse(""))
+      EntityUtils.consume(response.getEntity)
+      ApiResponse(response.getStatusLine.getStatusCode, body)
+    }
+  }
+
+  /** Get a web page as the given user; returns the status code and the body. */
+  def getPage(path: String, login: String, password: String): ApiResponse = {
+    withWebSession(login, password) { httpClient =>
+      val response = httpClient.execute(new HttpGet(s"http://localhost:$port$path"))
+      val body = Option(response.getEntity).map(EntityUtils.toString(_, "UTF-8")).getOrElse("")
+      ApiResponse(response.getStatusLine.getStatusCode, body)
     }
   }
 
@@ -250,6 +328,44 @@ class TestingGitBucketServer(val port: Int = 19999) extends AutoCloseable {
     }
   }
 
+  /** Set system settings in gitbucket.conf; it is read on every request. */
+  def updateSettings(settings: (String, String)*): Unit = {
+    val conf = new File(dir, "gitbucket.conf")
+    val props = new java.util.Properties()
+    if (conf.exists) {
+      Using.resource(new java.io.FileInputStream(conf))(props.load)
+    }
+    settings.foreach { case (key, value) => props.setProperty(key, value) }
+    Using.resource(new java.io.FileOutputStream(conf))(props.store(_, null))
+  }
+
+  /** Create a repository by cloning from a URL via the web form and return the status code and response body. */
+  def createRepositoryByClone(
+    owner: String,
+    name: String,
+    sourceUrl: String,
+    login: String,
+    password: String
+  ): ApiResponse = {
+    withWebSession(login, password) { httpClient =>
+      val post = new HttpPost(s"http://localhost:$port/new")
+      post.setEntity(
+        new UrlEncodedFormEntity(
+          JArrays.asList(
+            new BasicNameValuePair("owner", owner),
+            new BasicNameValuePair("name", name),
+            new BasicNameValuePair("isPrivate", "false"),
+            new BasicNameValuePair("initOption", "COPY"),
+            new BasicNameValuePair("sourceUrl", sourceUrl)
+          )
+        )
+      )
+      val response = httpClient.execute(post)
+      val responseBody = Option(response.getEntity).map(EntityUtils.toString(_, "UTF-8")).getOrElse("")
+      ApiResponse(response.getStatusLine.getStatusCode, responseBody)
+    }
+  }
+
   /** Disable forking on a repository via the web settings options form. */
   def disableFork(owner: String, name: String, login: String, password: String): Unit = {
     withWebSession(login, password) { httpClient =>
@@ -273,7 +389,8 @@ class TestingGitBucketServer(val port: Int = 19999) extends AutoCloseable {
   }
 
   private def withWebSession[T](login: String, password: String)(f: CloseableHttpClient => T): T = {
-    Using.resource(HttpClients.custom().setDefaultCookieStore(new BasicCookieStore()).build()) { httpClient =>
+    Using.resource(TestingGitBucketServer.webClient()) { httpClient =>
+      TestingGitBucketServer.openSigninPage(httpClient, port)
       val signin = new HttpPost(s"http://localhost:$port/signin")
       signin.setEntity(
         new UrlEncodedFormEntity(
@@ -300,5 +417,37 @@ class TestingGitBucketServer(val port: Int = 19999) extends AutoCloseable {
   def close(): Unit = {
     server.stop()
     FileUtil.deleteIfExists(dir)
+    if (previousHome == null) System.clearProperty("gitbucket.home")
+    else System.setProperty("gitbucket.home", previousHome)
   }
+}
+
+object TestingGitBucketServer {
+
+  /**
+   * Opens the sign-in page, as a browser does before signing in: the session and its CSRF token come from it, and a
+   * sign-in without them is refused.
+   */
+  def openSigninPage(httpClient: CloseableHttpClient, port: Int): Unit =
+    Using.resource(httpClient.execute(new HttpGet(s"http://localhost:$port/signin"))) { response =>
+      EntityUtils.consume(response.getEntity)
+    }
+
+  /**
+   * A client that keeps cookies and sends the CSRF token from the XSRF-TOKEN cookie with requests that change
+   * something, like gitbucket.js does in the browser.
+   */
+  def webClient(cookies: BasicCookieStore = new BasicCookieStore()): CloseableHttpClient =
+    HttpClients
+      .custom()
+      .setDefaultCookieStore(cookies)
+      .addInterceptorLast(new HttpRequestInterceptor {
+        override def process(request: HttpRequest, context: HttpContext): Unit =
+          if (request.getRequestLine.getMethod != "GET") {
+            cookies.getCookies.asScala.find(_.getName == "XSRF-TOKEN").foreach { cookie =>
+              request.setHeader("X-CSRF-TOKEN", cookie.getValue)
+            }
+          }
+      })
+      .build()
 }

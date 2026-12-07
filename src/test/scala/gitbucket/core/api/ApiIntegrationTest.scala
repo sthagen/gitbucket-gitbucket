@@ -4,7 +4,7 @@ import gitbucket.core.TestingGitBucketServer
 import gitbucket.core.api.ApiError
 import org.apache.commons.io.IOUtils
 import org.eclipse.jgit.api.Git
-import org.json4s.{DefaultFormats, JArray, JObject, JNull, JString, jvalue2extractable}
+import org.json4s.{DefaultFormats, JArray, JObject, JNull, JString, jvalue2extractable, jvalue2monadic}
 import org.json4s.jackson.JsonMethods.parse
 import org.scalatest.funsuite.AnyFunSuite
 
@@ -294,6 +294,34 @@ class ApiIntegrationTest extends AnyFunSuite {
         assert(label2.getName == "duplicate")
         assert(label2.getColor == "cccccc")
         assert(label2.getUrl == "http://localhost:19999/api/v3/repos/root/issue_label_test/labels/duplicate")
+      }
+
+      // Add labels with a plain array body
+      {
+        val response = server.postApi(
+          s"/api/v3/repos/root/issue_label_test/issues/${issue.getNumber}/labels",
+          """["enhancement"]""",
+          "root",
+          "root"
+        )
+        assert(response.status == 200)
+
+        val labels = repo.getIssue(issue.getNumber).getLabels
+        assert(labels.size() == 3)
+        issue.removeLabel("enhancement")
+      }
+
+      // Bodies in no documented form are rejected and don't change the labels
+      {
+        val path = s"/api/v3/repos/root/issue_label_test/issues/${issue.getNumber}/labels"
+        Seq("{}", """{"labels":"bug"}""", """[{"name":"bug"}]""", "[1]", "null").foreach { body =>
+          assert(server.putApi(path, body, "root", "root").status == 400, s"PUT $body")
+          assert(server.postApi(path, body, "root", "root").status == 400, s"POST $body")
+        }
+        assert(repo.getIssue(issue.getNumber).getLabels.size() == 2)
+
+        assert(server.putApi(path, """{"labels":["bug","duplicate"]}""", "root", "root").status == 200)
+        assert(repo.getIssue(issue.getNumber).getLabels.size() == 2)
       }
 
       // Remove a label
@@ -882,6 +910,32 @@ class ApiIntegrationTest extends AnyFunSuite {
     }
   }
 
+  test("POST /repos/:owner/:repo/pulls requires write permission when converting an issue") {
+    Using.resource(new TestingGitBucketServer(19999)) { server =>
+      val github = server.client("root", "root")
+      val repo = github.createRepository("pulls_issue_permission_test").autoInit(true).create()
+      val sha1 = repo.getBranch("main").getSHA1
+      repo.createRef("refs/heads/feature", sha1)
+      server.createUser(
+        "pulls-issue-reader",
+        "pulls-issue-reader-pass",
+        "pulls-issue-reader@example.invalid",
+        "root",
+        "root"
+      )
+
+      val issue = repo.createIssue("Convert me").create()
+      val response = server.postApi(
+        "/api/v3/repos/root/pulls_issue_permission_test/pulls",
+        s"""{"issue":${issue.getNumber},"head":"feature","base":"main"}""",
+        "pulls-issue-reader",
+        "pulls-issue-reader-pass"
+      )
+
+      assert(response.status == 401, s"Expected 401 but got ${response.status}")
+    }
+  }
+
   test("POST /repos/:owner/:repo/pulls with an unparsable request body returns 400") {
     Using.resource(new TestingGitBucketServer(19999)) { server =>
       val github = server.client("root", "root")
@@ -889,6 +943,94 @@ class ApiIntegrationTest extends AnyFunSuite {
 
       val response = server.postApi("/api/v3/repos/root/pulls_bad_body_test/pulls", "{", "root", "root")
       assert(response.status == 400, s"Expected 400 but got ${response.status}")
+    }
+  }
+
+  test("PATCH and PUT merge pull request APIs require write permission") {
+    Using.resource(new TestingGitBucketServer(19999)) { server =>
+      val github = server.client("root", "root")
+      val repo = github.createRepository("pulls_write_permission_test").autoInit(true).create()
+      val sha1 = repo.getBranch("main").getSHA1
+      repo.createRef("refs/heads/feature", sha1)
+      repo
+        .createContent()
+        .content("feature content")
+        .path("feature.txt")
+        .message("Add feature file")
+        .branch("feature")
+        .commit()
+      server.createUser("pulls-reader", "pulls-reader-pass", "pulls-reader@example.invalid", "root", "root")
+
+      val createResponse = server.postApi(
+        "/api/v3/repos/root/pulls_write_permission_test/pulls",
+        """{"title":"Add feature","head":"feature","base":"main"}""",
+        "root",
+        "root"
+      )
+      assert(createResponse.status == 200, s"Expected 200 but got ${createResponse.status}")
+
+      val updateResponse = server.patchApi(
+        "/api/v3/repos/root/pulls_write_permission_test/pulls/1",
+        """{"title":"Unauthorized update"}""",
+        "pulls-reader",
+        "pulls-reader-pass"
+      )
+      assert(updateResponse.status == 401, s"Expected 401 but got ${updateResponse.status}")
+
+      val mergeResponse = server.putApi(
+        "/api/v3/repos/root/pulls_write_permission_test/pulls/1/merge",
+        """{"merge_method":"merge"}""",
+        "pulls-reader",
+        "pulls-reader-pass"
+      )
+      assert(mergeResponse.status == 401, s"Expected 401 but got ${mergeResponse.status}")
+    }
+  }
+
+  test("PUT merge pull request checks the optional head SHA") {
+    Using.resource(new TestingGitBucketServer(19999)) { server =>
+      val repo = server.client("root", "root").createRepository("pulls_merge_sha_test").autoInit(true).create()
+      val baseSha = repo.getBranch("main").getSHA1
+
+      def createPull(branch: String): (Int, String) = {
+        repo.createRef(s"refs/heads/$branch", baseSha)
+        repo.createContent().content(branch).path(s"$branch.txt").message("Add file").branch(branch).commit()
+        val response = server.postApi(
+          "/api/v3/repos/root/pulls_merge_sha_test/pulls",
+          s"""{"title":"$branch","head":"$branch","base":"main"}""",
+          "root",
+          "root"
+        )
+        assert(response.status == 200, response.body)
+        val pull = parse(response.body)
+        ((pull \ "number").extract[Int], (pull \ "head" \ "sha").extract[String])
+      }
+
+      def merge(number: Int, body: String) =
+        server.putApi(s"/api/v3/repos/root/pulls_merge_sha_test/pulls/$number/merge", body, "root", "root")
+
+      val (number, oldSha) = createPull("with-sha")
+      repo.createContent().content("more").path("more.txt").message("Update head").branch("with-sha").commit()
+      val newSha = repo.getBranch("with-sha").getSHA1
+      assert(newSha != oldSha)
+
+      val stale = merge(number, s"""{"sha":"$oldSha"}""")
+      assert(stale.status == 409, stale.body)
+      assert(
+        (parse(stale.body) \ "message").extract[String] == "Head branch was modified. Review and try the merge again."
+      )
+      assert(repo.getBranch("main").getSHA1 == baseSha)
+      val pull = server.getApi(s"/api/v3/repos/root/pulls_merge_sha_test/pulls/$number", "root", "root")
+      assert((parse(pull.body) \ "state").extract[String] == "open")
+
+      val matching = merge(number, s"""{"sha":"$newSha"}""")
+      assert(matching.status == 200, matching.body)
+      assert((parse(matching.body) \ "merged").extract[Boolean])
+
+      val (withoutSha, _) = createPull("without-sha")
+      val omitted = merge(withoutSha, """{"merge_method":"merge"}""")
+      assert(omitted.status == 200, omitted.body)
+      assert((parse(omitted.body) \ "merged").extract[Boolean])
     }
   }
 
@@ -965,6 +1107,159 @@ class ApiIntegrationTest extends AnyFunSuite {
       val response =
         server.patchApi("/api/v3/repos/root/release_patch_bad_body_test/releases/v1.0.0", "{", "root", "root")
       assert(response.status == 400, s"Expected 400 but got ${response.status}")
+    }
+  }
+
+  test("POST /repos/:owner/:repo/hooks with unknown event names returns 422 and stores nothing") {
+    Using.resource(new TestingGitBucketServer(19999)) { server =>
+      val github = server.client("root", "root")
+      github.createRepository("hook_unknown_event_test").autoInit(true).create()
+
+      val response = server.postApi(
+        "/api/v3/repos/root/hook_unknown_event_test/hooks",
+        """{"config":{"url":"http://example.com/hook","content_type":"json"},"events":["push","*","foo","*"]}""",
+        "root",
+        "root"
+      )
+      assert(response.status == 422, s"Expected 422 but got ${response.status}")
+      assert(
+        parse(response.body).extract[ApiError] == ApiError(
+          "Unknown webhook events: *, foo",
+          Some("https://docs.github.com/en/rest/repos/webhooks#create-a-repository-webhook")
+        )
+      )
+      val hooks = server.getApi("/api/v3/repos/root/hook_unknown_event_test/hooks", "root", "root")
+      assert(parse(hooks.body) == JArray(Nil))
+    }
+  }
+
+  test("POST /repos/:owner/:repo/hooks stores known events that GitBucket doesn't send") {
+    Using.resource(new TestingGitBucketServer(19999)) { server =>
+      val github = server.client("root", "root")
+      github.createRepository("hook_unsent_event_test").autoInit(true).create()
+
+      val response = server.postApi(
+        "/api/v3/repos/root/hook_unsent_event_test/hooks",
+        """{"config":{"url":"http://example.com/hook","content_type":"json"},"events":["push","release"]}""",
+        "root",
+        "root"
+      )
+      assert(response.status == 200, s"Expected 200 but got ${response.status}")
+      assert((parse(response.body) \ "events").extract[List[String]].sorted == List("push", "release"))
+    }
+  }
+
+  test("PATCH /repos/:owner/:repo/hooks/:id with unknown event names returns 422 and keeps the events") {
+    Using.resource(new TestingGitBucketServer(19999)) { server =>
+      val github = server.client("root", "root")
+      github.createRepository("hook_patch_unknown_event_test").autoInit(true).create()
+      val config = """"config":{"url":"http://example.com/hook","content_type":"json"}"""
+
+      val created =
+        server.postApi("/api/v3/repos/root/hook_patch_unknown_event_test/hooks", s"""{$config}""", "root", "root")
+      assert(created.status == 200, s"Expected 200 but got ${created.status}")
+      val id = (parse(created.body) \ "id").extract[Int]
+
+      val path = s"/api/v3/repos/root/hook_patch_unknown_event_test/hooks/$id"
+      val response = server.patchApi(path, s"""{$config,"add_events":["*"]}""", "root", "root")
+      assert(response.status == 422, s"Expected 422 but got ${response.status}")
+      assert(
+        parse(response.body).extract[ApiError] == ApiError(
+          "Unknown webhook events: *",
+          Some("https://docs.github.com/en/rest/repos/webhooks#update-a-repository-webhook")
+        )
+      )
+      val hook = server.getApi(path, "root", "root")
+      assert((parse(hook.body) \ "events").extract[List[String]] == List("push"))
+    }
+  }
+
+  test("POST /repos/:owner/:repo/releases/:tag/assets stores the whole file") {
+    Using.resource(new TestingGitBucketServer(19999)) { server =>
+      val github = server.client("root", "root")
+      val repo = github.createRepository("release_asset_test").autoInit(true).create()
+      repo.createRef("refs/tags/v1", repo.getBranch("main").getSHA1)
+      server.postApi(
+        "/api/v3/repos/root/release_asset_test/releases",
+        """{"tag_name":"v1","name":"v1"}""",
+        "root",
+        "root"
+      )
+
+      val content = Array.tabulate[Byte](3000000)(i => (i * 31 % 251).toByte)
+      val uploaded =
+        server.postBytesApi(
+          "/api/v3/repos/root/release_asset_test/releases/v1/assets?name=a.bin",
+          content,
+          "root",
+          "root"
+        )
+      assert(uploaded.status == 200, uploaded.body)
+      assert((parse(uploaded.body) \ "size").extract[Long] == content.length)
+      val fileId = (parse(uploaded.body) \ "file_id").extract[String]
+      val (status, downloaded) = server.getAnonymousBytes(s"/root/release_asset_test/releases/v1/assets/$fileId")
+      assert(status == 200)
+      val storedSize = downloaded.length
+      assert(storedSize == content.length)
+      assert(java.util.Arrays.equals(downloaded, content), "stored content differs")
+    }
+  }
+
+  test("GET /repos/:owner/:repo/commits returns consecutive pages") {
+    Using.resource(new TestingGitBucketServer(19999)) { server =>
+      val github = server.client("root", "root")
+      val repo = github.createRepository("commit_paging_test").autoInit(true).create()
+      (1 to 6).foreach { i =>
+        repo.createContent().branch("main").content(s"$i").message(s"Commit $i").path(s"file$i.txt").commit()
+      }
+
+      def shas(query: String): List[String] = {
+        val response = server.getApi(s"/api/v3/repos/root/commit_paging_test/commits?$query", "root", "root")
+        assert(response.status == 200, response.body)
+        parse(response.body).extract[List[JObject]].map(c => (c \ "sha").extract[String])
+      }
+      val all = shas("per_page=100")
+      assert(all.size == 7)
+      assert(shas("per_page=3&page=1") == all.slice(0, 3))
+      assert(shas("per_page=3&page=2") == all.slice(3, 6))
+      assert(shas("per_page=3&page=3") == all.slice(6, 7))
+      assert(shas("page=1") == all)
+    }
+  }
+
+  test("GET /repos/:owner/:repo/issues and /pulls keep the requested order") {
+    Using.resource(new TestingGitBucketServer(19999)) { server =>
+      val github = server.client("root", "root")
+      val repo = github.createRepository("list_order_test").autoInit(true).create()
+      val sha = repo.getBranch("main").getSHA1
+      server.createUser("user2", "user2", "user2@example.com", "root", "root")
+      server.putApi("/api/v3/repos/root/list_order_test/collaborators/user2", "root", "root")
+      // More than 4 of each: Scala's small immutable maps keep the insertion order, larger ones don't
+      val issues = (1 to 8).map { i =>
+        val builder = repo.createIssue(s"Issue $i")
+        if (i == 3) builder.assignee("root").assignee("user2")
+        builder.create().getNumber
+      }.toList
+      val pulls = (1 to 8).map { i =>
+        repo.createRef(s"refs/heads/branch$i", sha)
+        repo.createContent().branch(s"branch$i").content(s"$i").message(s"Change $i").path(s"file$i.txt").commit()
+        repo.createPullRequest(s"Pull request $i", s"branch$i", "main", "").getNumber
+      }.toList
+
+      def numbers(path: String): List[Int] = {
+        val response = server.getApi(s"/api/v3/repos/root/list_order_test/$path", "root", "root")
+        assert(response.status == 200, response.body)
+        parse(response.body).extract[List[JObject]].map(i => (i \ "number").extract[Int])
+      }
+      assert(numbers("issues") == issues.reverse)
+      assert(numbers("issues?direction=asc") == issues)
+      val assigned = server.getApi("/api/v3/repos/root/list_order_test/issues?assigned=user2", "root", "root")
+      val assignedIssues = parse(assigned.body).extract[List[JObject]]
+      assert(assignedIssues.map(i => (i \ "number").extract[Int]) == List(issues(2)))
+      val assignees = (assignedIssues.head \ "assignees").extract[List[JObject]].map(a => (a \ "login").extract[String])
+      assert(assignees.sorted == List("root", "user2"))
+      assert(numbers("pulls") == pulls.reverse)
+      assert(numbers("pulls?direction=asc") == pulls)
     }
   }
 }

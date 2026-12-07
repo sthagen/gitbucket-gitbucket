@@ -41,6 +41,7 @@ abstract class ControllerBase
     with JacksonJsonSupport
     with I18nSupport
     with FlashMapSupport
+    with gitbucket.core.scalatra.FlashMapSessionSupport
     with Validations
     with SystemSettingsService {
 
@@ -107,12 +108,34 @@ abstract class ControllerBase
   private def LoginAccount: Option[Account] = {
     request
       .getAs[Account](Keys.Session.LoginAccount)
-      .orElse(session.getAs[Account](Keys.Session.LoginAccount))
+      .orElse(sessionOption.flatMap(_.getAs[Account](Keys.Session.LoginAccount)).flatMap(currentAccount))
       .orElse {
         if (isDevFeatureEnabled(DevFeatures.KeepSession)) {
           getLoginAccountFromLocalFile()
         } else None
       }
+  }
+
+  /**
+   * The signed-in account as it is now, so that disabling a user or changing the admin flag applies to existing
+   * sessions. The session ends if the account is disabled or removed.
+   */
+  private def currentAccount(account: Account): Option[Account] = {
+    if (request.getAttribute(Keys.Request.DBSession) == null) {
+      Some(account) // assets and git-lfs requests have no database session
+    } else {
+      AccountService.getAccountByUserName(account.userName) match {
+        case Some(current) =>
+          if (current != account) {
+            session.setAttribute(Keys.Session.LoginAccount, current)
+          }
+          Some(current)
+        case None =>
+          logger.info(s"Ended the session of ${account.userName}: the account is disabled or removed")
+          session.invalidate()
+          None
+      }
+    }
   }
 
   def ajaxGet(path: String)(action: => Any): Route =
@@ -359,7 +382,16 @@ case class Context(
     case agent if agent.contains("Win")   => "windows"
     case _                                => null
   }
-  val sidebarCollapse: Boolean = request.getSession.getAttribute("sidebar-collapse") != null
+  val sidebarCollapse: Boolean = Option(request.getSession(false)).exists(_.getAttribute("sidebar-collapse") != null)
+
+  /**
+   * The session's CSRF token for forms, see [[PreProcessControllerBase]]. Creates the session and the token if
+   * needed.
+   */
+  def csrfToken: String = PreProcessControllerBase.csrfToken(request)
+
+  /** The CSRF token for the layout's meta tag: empty if the request has no session, so that no session is created. */
+  def csrfTokenIfSession: String = if (request.getSession(false) == null) "" else csrfToken
 
   def withLoginAccount(f: Account => Any): Any = {
     loginAccount match {

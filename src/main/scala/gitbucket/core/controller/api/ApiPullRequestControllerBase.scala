@@ -80,6 +80,7 @@ trait ApiPullRequestControllerBase extends ControllerBase {
         case Left(createPullReq) =>
           val (reqOwner, reqBranch) = parseCompareIdentifier(createPullReq.head, repository.owner)
           getRepository(reqOwner, repository.name)
+            .filter(source => context.loginAccount.exists(account => isReadable(source.repository, Some(account))))
             .flatMap { forkedRepository =>
               getPullRequestCommitFromTo(repository, forkedRepository, createPullReq.base, reqBranch) match {
                 case (Some(commitIdFrom), Some(commitIdTo)) =>
@@ -116,33 +117,38 @@ trait ApiPullRequestControllerBase extends ControllerBase {
               NotFound()
             }
         case Right(createPullReqAlt) =>
-          val (reqOwner, reqBranch) = parseCompareIdentifier(createPullReqAlt.head, repository.owner)
-          getRepository(reqOwner, repository.name)
-            .flatMap { forkedRepository =>
-              getPullRequestCommitFromTo(repository, forkedRepository, createPullReqAlt.base, reqBranch) match {
-                case (Some(commitIdFrom), Some(commitIdTo)) =>
-                  changeIssueToPullRequest(repository.owner, repository.name, createPullReqAlt.issue)
-                  createPullRequest(
-                    originRepository = repository,
-                    issueId = createPullReqAlt.issue,
-                    originBranch = createPullReqAlt.base,
-                    requestUserName = reqOwner,
-                    requestRepositoryName = repository.name,
-                    requestBranch = reqBranch,
-                    commitIdFrom = commitIdFrom.getName,
-                    commitIdTo = commitIdTo.getName,
-                    isDraft = false,
-                    loginAccount = context.loginAccount.get,
-                    settings = context.settings
-                  )
-                  getApiPullRequest(repository, createPullReqAlt.issue).map(JsonFormat(_))
-                case _ =>
-                  None
+          if (!isWritable(repository.repository, context.loginAccount)) {
+            Unauthorized()
+          } else {
+            val (reqOwner, reqBranch) = parseCompareIdentifier(createPullReqAlt.head, repository.owner)
+            getRepository(reqOwner, repository.name)
+              .filter(source => context.loginAccount.exists(account => isReadable(source.repository, Some(account))))
+              .flatMap { forkedRepository =>
+                getPullRequestCommitFromTo(repository, forkedRepository, createPullReqAlt.base, reqBranch) match {
+                  case (Some(commitIdFrom), Some(commitIdTo)) =>
+                    changeIssueToPullRequest(repository.owner, repository.name, createPullReqAlt.issue)
+                    createPullRequest(
+                      originRepository = repository,
+                      issueId = createPullReqAlt.issue,
+                      originBranch = createPullReqAlt.base,
+                      requestUserName = reqOwner,
+                      requestRepositoryName = repository.name,
+                      requestBranch = reqBranch,
+                      commitIdFrom = commitIdFrom.getName,
+                      commitIdTo = commitIdTo.getName,
+                      isDraft = false,
+                      loginAccount = context.loginAccount.get,
+                      settings = context.settings
+                    )
+                    getApiPullRequest(repository, createPullReqAlt.issue).map(JsonFormat(_))
+                  case _ =>
+                    None
+                }
               }
-            }
-            .getOrElse {
-              NotFound()
-            }
+              .getOrElse {
+                NotFound()
+              }
+          }
       }
     } getOrElse BadRequest()
   })
@@ -151,7 +157,7 @@ trait ApiPullRequestControllerBase extends ControllerBase {
    * v. Update a pull request
    * https://docs.github.com/en/rest/reference/pulls#update-a-pull-request
    */
-  patch("/api/v3/repos/:owner/:repository/pulls/:id")(referrersOnly { repository =>
+  patch("/api/v3/repos/:owner/:repository/pulls/:id")(writableUsersOnly { repository =>
     (for {
       issueId <- params("id").toIntOpt
       account <- context.loginAccount
@@ -225,69 +231,75 @@ trait ApiPullRequestControllerBase extends ControllerBase {
    * ix. Merge a pull request (Merge Button)
    * https://docs.github.com/en/rest/reference/pulls#merge-a-pull-request
    */
-  put("/api/v3/repos/:owner/:repository/pulls/:id/merge")(referrersOnly { repository =>
-    (for {
-      // TODO: crash when body is empty
-      // TODO: Implement sha parameter
-      data <- extractFromJsonBody[MergeAPullRequest]
-      issueId <- params("id").toIntOpt
-      (issue, pullReq) <- getPullRequest(repository.owner, repository.name, issueId)
-    } yield {
-      if (checkConflict(repository.owner, repository.name, pullReq.branch, issueId).isDefined) {
-        Conflict(
-          JsonFormat(
-            FailToMergePrResponse(
-              message = "Head branch was modified. Review and try the merge again.",
-              documentation_url = "https://docs.github.com/en/rest/reference/pulls#merge-a-pull-request",
-            )
-          )
-        )
-      } else {
-        if (issue.closed) {
-          MethodNotAllowed(
+  put("/api/v3/repos/:owner/:repository/pulls/:id/merge")(writableUsersOnly { repository =>
+    LockUtil.lock(s"${repository.owner}/${repository.name}") {
+      (for {
+        // TODO: crash when body is empty
+        data <- extractFromJsonBody[MergeAPullRequest]
+        issueId <- params("id").toIntOpt
+        (issue, pullReq) <- getPullRequest(repository.owner, repository.name, issueId)
+      } yield {
+        val headMismatch = data.sha.exists { sha =>
+          sha != pullReq.commitIdTo || Using.resource(Git.open(getRepositoryDir(repository.owner, repository.name))) {
+            git => !Option(git.getRepository.resolve(s"refs/pull/$issueId/head")).exists(_.name() == sha)
+          }
+        }
+        if (headMismatch || checkConflict(repository.owner, repository.name, pullReq.branch, issueId).isDefined) {
+          Conflict(
             JsonFormat(
               FailToMergePrResponse(
-                message = "Pull Request is not mergeable, Closed",
+                message = "Head branch was modified. Review and try the merge again.",
                 documentation_url = "https://docs.github.com/en/rest/reference/pulls#merge-a-pull-request",
               )
             )
           )
         } else {
-          val strategy =
-            if (data.merge_method.getOrElse("merge-commit") == "merge") "merge-commit"
-            else data.merge_method.getOrElse("merge-commit")
-          mergePullRequest(
-            repository,
-            issueId,
-            context.loginAccount.get,
-            data.commit_message.getOrElse(""), // TODO: Implement commit_title
-            strategy,
-            pullReq.isDraft,
-            context.settings
-          ) match {
-            case Right(objectId) =>
-              Ok(
-                JsonFormat(
-                  SuccessToMergePrResponse(
-                    sha = objectId.toString,
-                    merged = true,
-                    message = "Pull Request successfully merged"
-                  )
+          if (issue.closed) {
+            MethodNotAllowed(
+              JsonFormat(
+                FailToMergePrResponse(
+                  message = "Pull Request is not mergeable, Closed",
+                  documentation_url = "https://docs.github.com/en/rest/reference/pulls#merge-a-pull-request",
                 )
               )
-            case Left(message) =>
-              MethodNotAllowed(
-                JsonFormat(
-                  FailToMergePrResponse(
-                    message = "Pull Request is not mergeable",
-                    documentation_url = "https://docs.github.com/en/rest/reference/pulls#merge-a-pull-request",
+            )
+          } else {
+            val strategy =
+              if (data.merge_method.getOrElse("merge-commit") == "merge") "merge-commit"
+              else data.merge_method.getOrElse("merge-commit")
+            mergePullRequest(
+              repository,
+              issueId,
+              context.loginAccount.get,
+              data.commit_message.getOrElse(""), // TODO: Implement commit_title
+              strategy,
+              pullReq.isDraft,
+              context.settings
+            ) match {
+              case Right(objectId) =>
+                Ok(
+                  JsonFormat(
+                    SuccessToMergePrResponse(
+                      sha = objectId.toString,
+                      merged = true,
+                      message = "Pull Request successfully merged"
+                    )
                   )
                 )
-              )
+              case Left(message) =>
+                MethodNotAllowed(
+                  JsonFormat(
+                    FailToMergePrResponse(
+                      message = "Pull Request is not mergeable",
+                      documentation_url = "https://docs.github.com/en/rest/reference/pulls#merge-a-pull-request",
+                    )
+                  )
+                )
+            }
           }
         }
-      }
-    })
+      }).getOrElse(NotFound())
+    }
   })
 
   /*

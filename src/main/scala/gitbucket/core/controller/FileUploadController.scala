@@ -1,18 +1,17 @@
 package gitbucket.core.controller
 
 import java.io.File
-
 import gitbucket.core.model.Account
 import gitbucket.core.service.{AccountService, ReleaseService, RepositoryService}
 import gitbucket.core.servlet.Database
-import gitbucket.core.util._
-import gitbucket.core.util.Directory._
-import gitbucket.core.util.Implicits._
+import gitbucket.core.util.*
+import gitbucket.core.util.Directory.*
+import gitbucket.core.util.Implicits.*
 import org.eclipse.jgit.api.Git
 import org.eclipse.jgit.dircache.DirCache
 import org.eclipse.jgit.lib.{Constants, FileMode}
-import org.scalatra._
-import org.scalatra.servlet.{FileItem, FileUploadSupport, MultipartConfig}
+import org.scalatra.*
+import org.scalatra.servlet.{FileItem, FileUploadSupport}
 import org.apache.commons.io.{FileUtils, IOUtils}
 
 import scala.util.Using
@@ -33,54 +32,67 @@ class FileUploadController
     with SystemSettingsService {
 
   post("/image") {
-    setMultipartConfig()
-    execute(
-      { (file, fileId) =>
-        FileUtils
-          .writeByteArrayToFile(new File(getTemporaryDir(session.getId), FileUtil.checkFilename(fileId)), file.get())
-        session += Keys.Session.Upload(fileId) -> file.name
-      },
-      FileUtil.isImage(_)
-    )
+    // Anonymous users can upload only an avatar on the registration page
+    if (
+      session.get(Keys.Session.LoginAccount).isDefined || loadSystemSettings().basicBehavior.allowAccountRegistration
+    ) {
+      execute(
+        { (file, fileId) =>
+          FileUtils
+            .writeByteArrayToFile(new File(getTemporaryDir(session.getId), FileUtil.checkFilename(fileId)), file.get())
+          session += Keys.Session.Upload(fileId) -> file.name
+        },
+        FileUtil.isImage(_)
+      )
+    } else BadRequest()
   }
 
   post("/tmp") {
-    setMultipartConfig()
-    execute(
-      { (file, fileId) =>
-        FileUtils
-          .writeByteArrayToFile(new File(getTemporaryDir(session.getId), FileUtil.checkFilename(fileId)), file.get())
-        session += Keys.Session.Upload(fileId) -> file.name
-      },
-      _ => true
-    )
+    // Don't accept not logged-in users
+    session.get(Keys.Session.LoginAccount).collect { case _: Account =>
+      execute(
+        { (file, fileId) =>
+          FileUtils
+            .writeByteArrayToFile(new File(getTemporaryDir(session.getId), FileUtil.checkFilename(fileId)), file.get())
+          session += Keys.Session.Upload(fileId) -> file.name
+        },
+        _ => true
+      )
+    } getOrElse BadRequest()
   }
 
   post("/file/:owner/:repository") {
-    setMultipartConfig()
-    execute(
-      { (file, fileId) =>
-        FileUtils.writeByteArrayToFile(
-          new File(
-            getAttachedDir(params("owner"), params("repository")),
-            FileUtil.checkFilename(fileId + "." + FileUtil.getExtension(file.getName))
-          ),
-          file.get()
-        )
-      },
-      _ => true
-    )
-  }
-
-  post("/wiki/:owner/:repository") {
-    setMultipartConfig()
     // Don't accept not logged-in users
     session.get(Keys.Session.LoginAccount).collect { case loginAccount: Account =>
       val owner = params("owner")
       val repository = params("repository")
 
-      // Check whether logged-in user is collaborator
-      onlyWikiEditable(owner, repository, loginAccount) {
+      // Check whether logged-in user can read the repository
+      onlyRepositoryReadableUser(owner, repository, loginAccount) {
+        execute(
+          { (file, fileId) =>
+            FileUtils.writeByteArrayToFile(
+              new File(
+                getAttachedDir(owner, repository),
+                FileUtil.checkFilename(fileId + "." + FileUtil.getExtension(file.getName))
+              ),
+              file.get()
+            )
+          },
+          _ => true
+        )
+      }
+    } getOrElse BadRequest()
+  }
+
+  post("/wiki/:owner/:repository") {
+    // Don't accept not logged-in users
+    session.get(Keys.Session.LoginAccount).collect { case loginAccount: Account =>
+      val owner = params("owner")
+      val repository = params("repository")
+
+      // Check whether logged-in user can edit Wiki
+      onlyWikiEditableUser(owner, repository, loginAccount) {
         execute(
           { (file, fileId) =>
             val fileName = file.getName
@@ -130,54 +142,64 @@ class FileUploadController
   }
 
   post("/release/:owner/:repository/*") {
-    setMultipartConfigForLargeFile()
     session
       .get(Keys.Session.LoginAccount)
-      .collect { case _: Account =>
+      .collect { case loginAccount: Account =>
         val owner = params("owner")
         val repository = params("repository")
         val tag = multiParams("splat").head
-        execute(
-          { (file, fileId) =>
-            FileUtils.writeByteArrayToFile(
-              new File(getReleaseFilesDir(owner, repository), FileUtil.checkFilename(tag + "/" + fileId)),
-              file.get()
-            )
-          },
-          _ => true
-        )
+        onlyRepositoryWritableUser(owner, repository, loginAccount) {
+          execute(
+            { (file, fileId) =>
+              FileUtils.writeByteArrayToFile(
+                new File(getReleaseFilesDir(owner, repository), FileUtil.checkFilename(tag + "/" + fileId)),
+                file.get()
+              )
+            },
+            _ => true,
+            loadSystemSettings().upload.largeMaxFileSize
+          )
+        }
       }
       .getOrElse(BadRequest())
   }
 
   post("/import") {
     import JDBCUtil.*
-    setMultipartConfig()
     session.get(Keys.Session.LoginAccount).collect {
       case loginAccount: Account if loginAccount.isAdmin =>
         execute(
           { (file, fileId) =>
             request2Session(request).conn.importAsSQL(file.getInputStream)
           },
-          _ => true
+          _ => true,
+          Long.MaxValue // Admins only; a database export can be larger than the upload limit
         )
     }
     redirect("/admin/data")
   }
 
-  private def setMultipartConfig(): Unit = {
-    val settings = loadSystemSettings()
-    val config = MultipartConfig(maxFileSize = Some(settings.upload.maxFileSize))
-    config.apply(request.getServletContext)
+  private def onlyRepositoryReadableUser(owner: String, repository: String, loginAccount: Account)(
+    action: => Any
+  ): Any = {
+    implicit val session: Session = Database.getSession(request)
+    getRepository(owner, repository) match {
+      case Some(x) if isReadable(x.repository, Some(loginAccount)) => action
+      case _                                                       => BadRequest()
+    }
   }
 
-  private def setMultipartConfigForLargeFile(): Unit = {
-    val settings = loadSystemSettings()
-    val config = MultipartConfig(maxFileSize = Some(settings.upload.largeMaxFileSize))
-    config.apply(request.getServletContext)
+  private def onlyRepositoryWritableUser(owner: String, repository: String, loginAccount: Account)(
+    action: => Any
+  ): Any = {
+    implicit val session: Session = Database.getSession(request)
+    getRepository(owner, repository) match {
+      case Some(x) if isWritable(x.repository, Some(loginAccount)) => action
+      case _                                                       => BadRequest()
+    }
   }
 
-  private def onlyWikiEditable(owner: String, repository: String, loginAccount: Account)(action: => Any): Any = {
+  private def onlyWikiEditableUser(owner: String, repository: String, loginAccount: Account)(action: => Any): Any = {
     implicit val session: Session = Database.getSession(request)
     getRepository(owner, repository) match {
       case Some(x) =>
@@ -191,8 +213,14 @@ class FileUploadController
     }
   }
 
-  private def execute(f: (FileItem, String) => Unit, mimeTypeChecker: String => Boolean) =
+  // The container doesn't apply a MultipartConfig set at request time, so the size is checked here
+  private def execute(
+    f: (FileItem, String) => Unit,
+    mimeTypeChecker: String => Boolean,
+    maxFileSize: Long = loadSystemSettings().upload.maxFileSize
+  ) =
     fileParams.get("file") match {
+      case Some(file) if file.size > maxFileSize    => RequestEntityTooLarge()
       case Some(file) if mimeTypeChecker(file.name) =>
         val fileId = FileUtil.generateFileId
         f(file, fileId)

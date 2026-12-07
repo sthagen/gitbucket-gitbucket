@@ -1,6 +1,6 @@
 package gitbucket.core.util
 
-import java.net.InetAddress
+import java.net.{Inet4Address, Inet6Address, InetAddress}
 
 import gitbucket.core.service.SystemSettingsService
 import org.apache.commons.net.util.SubnetUtils
@@ -10,6 +10,13 @@ import org.apache.http.impl.client.{BasicCredentialsProvider, CloseableHttpClien
 import scala.util.Using
 
 object HttpClientUtil {
+
+  /** 100.64.0.0/10, the shared address space of RFC 6598 (carrier-grade NAT). */
+  private val sharedAddressSpace = {
+    val utils = new SubnetUtils("100.64.0.0/10")
+    utils.setInclusiveHostCount(true)
+    utils.getInfo
+  }
 
   def withHttpClient[T](proxy: Option[SystemSettingsService.Proxy])(f: CloseableHttpClient => T): T = {
     val builder = HttpClientBuilder.create.useSystemProperties
@@ -30,9 +37,27 @@ object HttpClientUtil {
     Using.resource(builder.build())(f)
   }
 
-  def isPrivateAddress(address: String): Boolean = {
-    val ipAddress = InetAddress.getByName(address)
-    ipAddress.isSiteLocalAddress || ipAddress.isLinkLocalAddress || ipAddress.isLoopbackAddress
+  /** Whether any of the addresses the host resolves to is private. */
+  def isPrivateAddress(address: String): Boolean =
+    InetAddress.getAllByName(address).exists(isPrivateAddress)
+
+  def isPrivateAddress(ipAddress: InetAddress): Boolean =
+    ipAddress.isAnyLocalAddress ||
+      ipAddress.isSiteLocalAddress ||
+      ipAddress.isLinkLocalAddress ||
+      ipAddress.isLoopbackAddress ||
+      isSharedAddressSpace(ipAddress) ||
+      isUniqueLocalAddress(ipAddress)
+
+  private def isSharedAddressSpace(ipAddress: InetAddress): Boolean = ipAddress match {
+    case ipv4: Inet4Address => sharedAddressSpace.isInRange(ipv4.getHostAddress)
+    case _                  => false
+  }
+
+  /** fc00::/7, IPv6 unique local addresses (RFC 4193). */
+  private def isUniqueLocalAddress(ipAddress: InetAddress): Boolean = ipAddress match {
+    case ipv6: Inet6Address => (ipv6.getAddress()(0) & 0xfe) == 0xfc
+    case _                  => false
   }
 
   def inIpRange(ipRange: String, ipAddress: String): Boolean = {

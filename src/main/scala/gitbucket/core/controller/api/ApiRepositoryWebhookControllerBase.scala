@@ -8,13 +8,22 @@ import gitbucket.core.util.Implicits._
 import org.scalatra.NoContent
 
 trait ApiRepositoryWebhookControllerBase extends ControllerBase {
-  self: RepositoryService & WebHookService & ReferrerAuthenticator & WritableUsersAuthenticator =>
+  self: RepositoryService & WebHookService & OwnerAuthenticator =>
+
+  /** Map event names to events; unknown names end the request with 422. */
+  private def toEvents(names: Seq[String], documentationUrl: String): Set[WebHook.Event] = {
+    val unknown = names.filter(WebHook.Event.valueOpt(_).isEmpty).distinct
+    if (unknown.nonEmpty) {
+      halt(422, JsonFormat(ApiError(s"Unknown webhook events: ${unknown.mkString(", ")}", Some(documentationUrl))))
+    }
+    names.map(WebHook.Event.valueOf).toSet
+  }
 
   /*
    * i. List repository webhooks
    * https://docs.github.com/en/rest/reference/repos#list-repository-webhooks
    */
-  get("/api/v3/repos/:owner/:repository/hooks")(referrersOnly { repository =>
+  get("/api/v3/repos/:owner/:repository/hooks")(ownerOnly { repository =>
     val apiWebhooks = for {
       (hook, events) <- getWebHooks(repository.owner, repository.name)
     } yield {
@@ -27,11 +36,11 @@ trait ApiRepositoryWebhookControllerBase extends ControllerBase {
    * ii. Create a repository webhook
    * https://docs.github.com/en/rest/reference/repos#create-a-repository-webhook
    */
-  post("/api/v3/repos/:owner/:repository/hooks")(writableUsersOnly { repository =>
+  post("/api/v3/repos/:owner/:repository/hooks")(ownerOnly { repository =>
     (for {
       data <- extractFromJsonBody[CreateARepositoryWebhook] if data.isValid
       ctype = if (data.config.content_type == "form") WebHookContentType.FORM else WebHookContentType.JSON
-      events = data.events.map(p => WebHook.Event.valueOf(p)).toSet
+      events = toEvents(data.events, "https://docs.github.com/en/rest/repos/webhooks#create-a-repository-webhook")
     } yield {
       addWebHook(
         repository.owner,
@@ -52,9 +61,9 @@ trait ApiRepositoryWebhookControllerBase extends ControllerBase {
    * iii. Get a repository webhook
    * https://docs.github.com/en/rest/reference/repos#get-a-repository-webhook
    */
-  get("/api/v3/repos/:owner/:repository/hooks/:id")(referrersOnly { repository =>
+  get("/api/v3/repos/:owner/:repository/hooks/:id")(ownerOnly { repository =>
     val hookId = params("id").toInt
-    getWebHookById(hookId) match {
+    getWebHookById(repository.owner, repository.name, hookId) match {
       case Some(hook) => JsonFormat(ApiWebhook("Repository", hook._1, hook._2))
       case _          => NotFound()
     }
@@ -64,7 +73,7 @@ trait ApiRepositoryWebhookControllerBase extends ControllerBase {
    * iv. Update a repository webhook
    * https://docs.github.com/en/rest/reference/repos#update-a-repository-webhook
    */
-  patch("/api/v3/repos/:owner/:repository/hooks/:id")(writableUsersOnly { repository =>
+  patch("/api/v3/repos/:owner/:repository/hooks/:id")(ownerOnly { repository =>
     val hookId = params("id").toInt
     (for {
       data <- extractFromJsonBody[UpdateARepositoryWebhook] if data.isValid
@@ -73,22 +82,27 @@ trait ApiRepositoryWebhookControllerBase extends ControllerBase {
         case _      => WebHookContentType.FORM
       }
     } yield {
-      val events = (data.events ++ data.add_events)
-        .filterNot(p => data.remove_events.contains(p))
-        .map(p => WebHook.Event.valueOf(p))
-        .toSet
-      updateWebHookByApi(
-        hookId,
-        repository.owner,
-        repository.name,
-        data.config.url,
-        events,
-        ctype,
-        data.config.secret
+      val events = toEvents(
+        (data.events ++ data.add_events).filterNot(p => data.remove_events.contains(p)),
+        "https://docs.github.com/en/rest/repos/webhooks#update-a-repository-webhook"
       )
-      getWebHookById(hookId) match {
-        case Some(updatedHook) => JsonFormat(ApiWebhook("Repository", updatedHook._1, updatedHook._2))
-        case _                 =>
+      if (
+        updateWebHookByApi(
+          hookId,
+          repository.owner,
+          repository.name,
+          data.config.url,
+          events,
+          ctype,
+          data.config.secret
+        )
+      ) {
+        getWebHookById(repository.owner, repository.name, hookId) match {
+          case Some(updatedHook) => JsonFormat(ApiWebhook("Repository", updatedHook._1, updatedHook._2))
+          case _                 => NotFound()
+        }
+      } else {
+        NotFound()
       }
     }) getOrElse NotFound()
   })
@@ -97,14 +111,9 @@ trait ApiRepositoryWebhookControllerBase extends ControllerBase {
    * v. Delete a repository webhook
    * https://docs.github.com/en/rest/reference/repos#delete-a-repository-webhook
    */
-  delete("/api/v3/repos/:owner/:repository/hooks/:id")(writableUsersOnly { repository =>
+  delete("/api/v3/repos/:owner/:repository/hooks/:id")(ownerOnly { repository =>
     val hookId = params("id").toInt
-    getWebHookById(hookId) match {
-      case Some(_) =>
-        deleteWebHookById(params("id").toInt)
-        NoContent()
-      case _ => NotFound()
-    }
+    if (deleteWebHookById(repository.owner, repository.name, hookId)) NoContent() else NotFound()
   })
 
   /*

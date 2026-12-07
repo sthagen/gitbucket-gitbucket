@@ -18,11 +18,12 @@
           @if(key.allowWrite){
             <label class="label label-warning">Write access</label>
           }
-          <a href="@helpers.url(repository)/settings/deploykey/delete/@key.deployKeyId" class="btn btn-sm btn-danger pull-right">Delete</a>
+          <a data-method="post" href="@helpers.url(repository)/settings/deploykey/delete/@key.deployKeyId" class="btn btn-sm btn-danger pull-right">Delete</a>
           }
         </div>
       </div>
       <form method="POST" action="@helpers.url(repository)/settings/deploykey" validate="true" autocomplete="off">
+        @helpers.csrfField
         <div class="panel panel-default">
           <div class="panel-heading strong">Add a deploy key</div>
           <div class="panel-body">

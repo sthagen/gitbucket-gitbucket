@@ -3,6 +3,7 @@ import com.jsuereth.sbtpgp.PgpKeys._
 val Organization = "io.github.gitbucket"
 val Name = "gitbucket"
 val GitBucketVersion = "4.48.0"
+// On a Scalatra upgrade, check the backports in src/main/scala/gitbucket/core/scalatra (see their Scaladoc)
 val ScalatraVersion = "3.2.1"
 val JettyVersion = "10.0.26"
 val JgitVersion = "6.10.1.202505221210-r"
@@ -37,32 +38,32 @@ libraryDependencies ++= Seq(
   "org.apache.commons"        % "commons-email"                % "1.6.0",
   "commons-net"               % "commons-net"                  % "3.13.0",
   "org.apache.httpcomponents" % "httpclient"                   % "4.5.14",
-  "org.apache.sshd"           % "apache-sshd"                  % "2.20.0" exclude ("org.slf4j", "slf4j-jdk14") exclude (
+  "org.apache.sshd"           % "apache-sshd"                  % "2.20.1" exclude ("org.slf4j", "slf4j-jdk14") exclude (
     "org.apache.sshd",
     "sshd-mina"
   ) exclude ("org.apache.sshd", "sshd-netty")
     exclude ("org.apache.sshd", "sshd-spring-sftp"),
-  "org.apache.tika"                 % "tika-core"                 % "4.1.0",
+  "org.apache.tika"                 % "tika-core"                 % "4.2.0",
   "com.github.takezoe"             %% "blocking-slick"            % "0.0.14",
   "com.novell.ldap"                 % "jldap"                     % "2009-10-07",
   "com.h2database"                  % "h2"                        % "2.5.252",
   "org.mariadb.jdbc"                % "mariadb-java-client"       % "2.7.15",
-  "org.postgresql"                  % "postgresql"                % "42.7.14",
-  "ch.qos.logback"                  % "logback-classic"           % "1.6.5",
+  "org.postgresql"                  % "postgresql"                % "42.7.15",
+  "ch.qos.logback"                  % "logback-classic"           % "1.6.8",
   ("com.zaxxer"                     % "HikariCP"                  % "7.1.0").exclude("org.slf4j", "slf4j-api"),
-  "com.typesafe"                    % "config"                    % "1.4.9",
+  "com.typesafe"                    % "config"                    % "1.4.10",
   "fr.brouillard.oss.security.xhub" % "xhub4j-core"               % "1.1.0",
-  "io.github.java-diff-utils"       % "java-diff-utils"           % "4.17",
+  "io.github.java-diff-utils"       % "java-diff-utils"           % "4.18",
   "org.cache2k"                     % "cache2k-api"               % "2.6.1.Final",
   "org.cache2k"                     % "cache2k-core"              % "2.6.1.Final",
   "net.coobird"                     % "thumbnailator"             % "0.4.21",
   "com.github.zafarkhaja"           % "java-semver"               % "0.10.2",
-  "com.nimbusds"                    % "oauth2-oidc-sdk"           % "11.38.2",
+  "com.nimbusds"                    % "oauth2-oidc-sdk"           % "11.39.1",
   "org.eclipse.jetty"               % "jetty-webapp"              % JettyVersion    % "provided",
   "javax.servlet"                   % "javax.servlet-api"         % "3.1.0"         % "provided",
   "junit"                           % "junit"                     % "4.13.2"        % "test",
   "org.scalatra"                   %% "scalatra-scalatest-javax"  % ScalatraVersion % "test",
-  "org.mockito"                     % "mockito-core"              % "5.24.0"        % "test",
+  "org.mockito"                     % "mockito-core"              % "5.25.0"        % "test",
   "org.testcontainers"              % "testcontainers-mysql"      % "2.0.5"         % "test",
   "org.testcontainers"              % "testcontainers-postgresql" % "2.0.5"         % "test",
   "net.i2p.crypto"                  % "eddsa"                     % "0.3.0",
